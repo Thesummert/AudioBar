@@ -18,7 +18,9 @@ use ringbuf::{
 };
 
 pub struct AudioSample {
+    // 音频流
     stream: Option<Stream>,
+    // 多线程
     thread: Option<JoinHandle<(Stream, HeapProd<[f32; 2]>)>>,
     is_running: Arc<AtomicBool>,
     producer: Option<HeapProd<[f32; 2]>>,
@@ -60,6 +62,7 @@ impl AudioSample {
             return Err("Faild to open new sample thread".to_string());
         }
 
+        // 更改所有权
         let mut stream = self.stream.take().ok_or({
             log::error!("Failed to get stream");
             "Failed to get stream"
