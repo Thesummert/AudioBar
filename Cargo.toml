@@ -1,0 +1,13 @@
+[package]
+name = "AudioBar"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.15"
+crossterm = "0.28"
+flexaudio = "0.8.2"
+log = "0.4.35"
+ratatui = "0.29"
+ringbuf = "0.4"
+rustfft = "6"
