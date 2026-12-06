@@ -11,7 +11,7 @@ mod audio_test {
     #[test]
     fn test_sample() -> Result<(), String> {
         // 测试声音采集
-        let mut audio = match AudioBar::audio_sample::AudioSample::new() {
+        let mut audio = match AudioBar::audio_sample::AudioSample::AudioSample::new() {
             Ok(audio) => audio,
             Err(e) => {
                 println!("Open failed {}", e);
@@ -45,5 +45,4 @@ mod audio_test {
         audio.stop().unwrap();
         Ok(())
     }
-
 }

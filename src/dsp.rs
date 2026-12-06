@@ -1,5 +1,6 @@
-use std::{f32::consts::PI, sync::Arc};
+use std::{f32::consts::PI, sync::Arc, thread::JoinHandle};
 
+use ringbuf::HeapProd;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 
 pub struct FftChannel {
