@@ -9,7 +9,7 @@ mod audio_test {
     use flexaudio::Error;
 
     #[test]
-    fn test() -> Result<(), String> {
+    fn test_sample() -> Result<(), String> {
         // 测试声音采集
         let mut audio = match AudioBar::audio_sample::AudioSample::new() {
             Ok(audio) => audio,
@@ -45,4 +45,5 @@ mod audio_test {
         audio.stop().unwrap();
         Ok(())
     }
+
 }
