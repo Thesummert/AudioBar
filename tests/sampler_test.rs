@@ -33,8 +33,7 @@ mod sampler_test {
 
         let output_dir = std::path::Path::new("target");
         fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
-        let file = File::create(output_dir.join("sampler_fft.csv"))
-            .map_err(|e| e.to_string())?;
+        let file = File::create(output_dir.join("sampler_fft.csv")).map_err(|e| e.to_string())?;
         let mut writer = BufWriter::new(file);
         writeln!(writer, "frame,channel,bin,magnitude").map_err(|e| e.to_string())?;
 
