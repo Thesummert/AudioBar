@@ -2,13 +2,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
-    }, thread::{self, JoinHandle}, time::Duration, vec,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+    vec,
 };
 
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::Split};
 
 use crate::{
-    audio_sample::AudioSample::{AudioSample, get_fresh_data}, dsp::FftChannel, sampler::AudioChannelNum::AudioSingleChannel,
+    audio_sample::AudioSample::{AudioSample, get_fresh_data}, dsp::FftChannel, sampler::AudioChannelNum::AudioSingleChannel, sliding_buffer::SlidingBuffer::{self, SlidingBuffer},
 };
 
 #[derive(PartialEq)]
@@ -21,7 +24,8 @@ struct Sampler {
     channel_num: AudioChannelNum, // 通道数量设置 单通道模式将两通道合并传入fft
     fft: Option<Vec<FftChannel>>, // FFT 实例 允许创建多个
     audio_consumer: Option<HeapCons<[f32; 2]>>, // 音频的所有权
-    scratch: Vec<Vec<f32>> // 存储临时数据
+    scratch: Vec<Vec<f32>>,       // 存储临时数据
+    audio_buffer: SlidingBuffer::SlidingBuffer<[f32;2]>,  // 存储音频数据
 }
 
 pub struct SampleOutput {
@@ -46,9 +50,11 @@ impl SamplerThread {
             }
         };
         let scratch = match channel {
-            AudioSingleChannel => vec![vec![0.0f32;size]],
-            AudioChannelNum::AudioDualChannel => vec![vec![0.0f32;size]; 2],
-        } ;
+            AudioSingleChannel => vec![vec![0.0f32; size]],
+            AudioChannelNum::AudioDualChannel => vec![vec![0.0f32; size]; 2],
+        };
+
+        let audio_buffer = SlidingBuffer::SlidingBuffer::<[f32;2]>::new(size);
 
         // 初始化多线程通信
         let rb = HeapRb::<Vec<f32>>::new(if channel == AudioSingleChannel { 1 } else { 2 });
@@ -58,7 +64,8 @@ impl SamplerThread {
             channel_num: channel,
             fft: fft,
             audio_consumer: audio,
-            scratch:scratch,
+            scratch: scratch,
+            audio_buffer: audio_buffer,
         };
 
         log::info!("采样线程初始化成功");
@@ -95,19 +102,7 @@ impl SamplerThread {
             while running.load(SeqCst) {
                 let data = get_fresh_data(&mut sampler.audio_consumer);
                 let freq = match data {
-                    Some(dat) => {
-                        match sampler.channel_num {
-                            AudioSingleChannel => {
-                                let scracth = &mut sampler.scratch[0];
-                                for i in 0..dat.len()  {
-                                    scracth[i] = (dat[0] + dat[1]) * 0.5f32;
-                                }
-                            },
-                            AudioChannelNum::AudioDualChannel => {
-                                let (left, right ) = sampler.scratch.split_at_mut(1);
-                            },
-                        }
-                    },
+                    Some(dat) => {}
                     // 没有数据的时候 将线程延迟1ms
                     None => thread::sleep(Duration::from_millis(1)),
                 };
