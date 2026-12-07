@@ -112,92 +112,99 @@ impl SamplerThread {
 
         self.thread = Some(thread::spawn(move || {
             // dsp线程 采样数据然后处理数据 处理完成后发送
-            while running.load(SeqCst) {
-                let data = get_fresh_data(&mut sampler.audio_consumer);
-                match data {
-                    Some(dat) => {
-                        if sampler.audio_buffer.is_full() {
-                            sampler.sliding_time += 1;
-                        }
-                        sampler.audio_buffer.push([dat[0], dat[1]]);
-                    }
-                    // 没有数据的时候 将线程延迟1ms
-                    None => thread::sleep(Duration::from_millis(1)),
-                };
-                // 当序列满足要求的时候 进行fft
-                if sampler.audio_buffer.is_full() && sampler.sliding_time > SLIDING_SIZE {
-                    match sampler.audio_buffer.copy_buffer(&mut sampler.scratch) {
-                        Ok(_) => match sampler.channel_num {
-                            // 单通道模式 合并两个声道输入
-                            AudioSingleChannel => {
-                                sampler.input_buffer.clear();
-                                for i in 0..sampler.scratch.len() {
-                                    sampler.input_buffer[0][i] =
-                                        (sampler.scratch[i][0] + sampler.scratch[i][1]) * 0.5f32;
-                                }
-                            }
-                            // 双通道 单独存储
-                            AudioChannelNum::AudioDualChannel => {
-                                sampler.input_buffer.clear();
-                                for i in 0..sampler.scratch.len() {
-                                    sampler.input_buffer[0][i] = sampler.scratch[i][0];
-                                    sampler.input_buffer[1][i] = sampler.scratch[i][1];
-                                }
-                            }
-                        },
-                        Err(e) => {
-                            log::error!("sliding error: {}", e);
-                        }
-                    }
-                    sampler.sliding_time = 0;
-
-                    // 处理fft
-                    match sampler.channel_num {
-                        AudioSingleChannel => match &mut sampler.fft {
-                            Some(fft) => {
-                                if fft[0].process(&sampler.input_buffer[0]).is_ok() {
-                                    let dat = vec![fft[0].get_result().clone()];
-                                    if !producer.try_push(dat).is_ok() {
-                                        log::error!("Failed to write producer in samppler thread");
-                                    }
-                                } else {
-                                    log::error!("Failed to process fft in samppler thread");
-                                };
-                            }
-                            None => {
-                                log::error!("None fft instance found in sampler thread");
-                            }
-                        },
-                        AudioChannelNum::AudioDualChannel => match &mut sampler.fft {
-                            Some(fft) => {
-                                if fft[0].process(&sampler.input_buffer[0]).is_ok()
-                                    && fft[1].process(&sampler.input_buffer[1]).is_ok()
-                                {
-                                    let dat = vec![
-                                        fft[0].get_result().clone(),
-                                        fft[1].get_result().clone(),
-                                    ];
-                                    if !producer.try_push(dat).is_ok() {
-                                        log::error!("Failed to write producer in samppler thread");
-                                    }
-                                } else {
-                                    log::error!("Failed to process fft in samppler thread");
-                                };
-                            }
-                            None => {
-                                log::error!("None fft instance found in sampler thread");
-                            }
-                        },
-                    }
-                }
-            }
-
-            log::info!("Sampler thread exit");
-
-            // 归还所有权
-            (sampler, running, producer)
+            run_sampler(sampler, running, producer)
         }));
 
         Ok(())
     }
+}
+
+// 采样线程函数
+fn run_sampler(
+    mut sampler: Sampler,
+    running: Arc<AtomicBool>,
+    mut producer: HeapProd<Vec<Vec<f32>>>,
+) -> (Sampler, Arc<AtomicBool>, HeapProd<Vec<Vec<f32>>>) {
+    while running.load(SeqCst) {
+        let data = get_fresh_data(&mut sampler.audio_consumer);
+        match data {
+            Some(dat) => {
+                if sampler.audio_buffer.is_full() {
+                    sampler.sliding_time += 1;
+                }
+                sampler.audio_buffer.push([dat[0], dat[1]]);
+            }
+            // 没有数据的时候 将线程延迟1ms
+            None => thread::sleep(Duration::from_millis(1)),
+        };
+        // 当序列满足要求的时候 进行fft
+        if sampler.audio_buffer.is_full() && sampler.sliding_time > SLIDING_SIZE {
+            match sampler.audio_buffer.copy_buffer(&mut sampler.scratch) {
+                Ok(_) => match sampler.channel_num {
+                    // 单通道模式 合并两个声道输入
+                    AudioSingleChannel => {
+                        sampler.input_buffer.clear();
+                        for i in 0..sampler.scratch.len() {
+                            sampler.input_buffer[0][i] =
+                                (sampler.scratch[i][0] + sampler.scratch[i][1]) * 0.5f32;
+                        }
+                    }
+                    // 双通道 单独存储
+                    AudioChannelNum::AudioDualChannel => {
+                        sampler.input_buffer.clear();
+                        for i in 0..sampler.scratch.len() {
+                            sampler.input_buffer[0][i] = sampler.scratch[i][0];
+                            sampler.input_buffer[1][i] = sampler.scratch[i][1];
+                        }
+                    }
+                },
+                Err(e) => {
+                    log::error!("sliding error: {}", e);
+                }
+            }
+            sampler.sliding_time = 0;
+
+            // 处理fft
+            match sampler.channel_num {
+                AudioSingleChannel => match &mut sampler.fft {
+                    Some(fft) => {
+                        if fft[0].process(&sampler.input_buffer[0]).is_ok() {
+                            let dat = vec![fft[0].get_result().clone()];
+                            if !producer.try_push(dat).is_ok() {
+                                log::error!("Failed to write producer in samppler thread");
+                            }
+                        } else {
+                            log::error!("Failed to process fft in samppler thread");
+                        };
+                    }
+                    None => {
+                        log::error!("None fft instance found in sampler thread");
+                    }
+                },
+                AudioChannelNum::AudioDualChannel => match &mut sampler.fft {
+                    Some(fft) => {
+                        if fft[0].process(&sampler.input_buffer[0]).is_ok()
+                            && fft[1].process(&sampler.input_buffer[1]).is_ok()
+                        {
+                            let dat =
+                                vec![fft[0].get_result().clone(), fft[1].get_result().clone()];
+                            if !producer.try_push(dat).is_ok() {
+                                log::error!("Failed to write producer in samppler thread");
+                            }
+                        } else {
+                            log::error!("Failed to process fft in samppler thread");
+                        };
+                    }
+                    None => {
+                        log::error!("None fft instance found in sampler thread");
+                    }
+                },
+            }
+        }
+    }
+
+    log::info!("Sampler thread exit");
+
+    // 归还所有权
+    (sampler, running, producer)
 }
