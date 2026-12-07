@@ -8,10 +8,14 @@ use std::{
     vec,
 };
 
-use ringbuf::{HeapCons, HeapProd, HeapRb, traits::Split};
+use ringbuf::{
+    HeapCons, HeapProd, HeapRb,
+    traits::{Producer, Split},
+};
 
+use crate::audio_sample::AudioSample::get_fresh_data;
 use crate::{
-    audio_sample::AudioSample::{AudioSample, get_fresh_data}, dsp::FftChannel, sampler::AudioChannelNum::AudioSingleChannel, sliding_buffer::SlidingBuffer::{self, SlidingBuffer},
+    dsp::FftChannel, sampler::AudioChannelNum::AudioSingleChannel, sliding_buffer::SlidingBuffer,
 };
 
 #[derive(PartialEq)]
@@ -20,12 +24,16 @@ pub enum AudioChannelNum {
     AudioDualChannel,   // 双通道模式
 }
 
+const SLIDING_SIZE: u32 = 512; // 滑动窗口
+
 struct Sampler {
     channel_num: AudioChannelNum, // 通道数量设置 单通道模式将两通道合并传入fft
     fft: Option<Vec<FftChannel>>, // FFT 实例 允许创建多个
     audio_consumer: Option<HeapCons<[f32; 2]>>, // 音频的所有权
-    scratch: Vec<Vec<f32>>,       // 存储临时数据
-    audio_buffer: SlidingBuffer::SlidingBuffer<[f32;2]>,  // 存储音频数据
+    scratch: Vec<[f32; 2]>,       // 存储临时数据
+    input_buffer: Vec<Vec<f32>>,  // 输入缓冲区
+    audio_buffer: SlidingBuffer::SlidingBuffer<[f32; 2]>, // 存储音频数据
+    sliding_time: u32,            // 滑动次数
 }
 
 pub struct SampleOutput {
@@ -34,10 +42,10 @@ pub struct SampleOutput {
 
 pub struct SamplerThread {
     sampler: Option<Sampler>,
-    thread: Option<JoinHandle<(Sampler)>>, // dsp处理线程
+    thread: Option<JoinHandle<(Sampler, Arc<AtomicBool>, HeapProd<Vec<Vec<f32>>>)>>, // dsp处理线程
     is_running: Arc<AtomicBool>,
-    producer: Option<HeapProd<Vec<f32>>>,
-    consumer: Option<HeapCons<Vec<f32>>>,
+    producer: Option<HeapProd<Vec<Vec<f32>>>>,
+    consumer: Option<HeapCons<Vec<Vec<f32>>>>,
 }
 
 impl SamplerThread {
@@ -49,15 +57,18 @@ impl SamplerThread {
                 Some(vec![FftChannel::new(size), FftChannel::new(size)])
             }
         };
-        let scratch = match channel {
+
+        let scratch = vec![[0.0f32; 2]; size];
+
+        let audio_buffer = SlidingBuffer::SlidingBuffer::<[f32; 2]>::new(size);
+
+        let input_buffer = match channel {
             AudioSingleChannel => vec![vec![0.0f32; size]],
             AudioChannelNum::AudioDualChannel => vec![vec![0.0f32; size]; 2],
         };
 
-        let audio_buffer = SlidingBuffer::SlidingBuffer::<[f32;2]>::new(size);
-
         // 初始化多线程通信
-        let rb = HeapRb::<Vec<f32>>::new(if channel == AudioSingleChannel { 1 } else { 2 });
+        let rb = HeapRb::<Vec<Vec<f32>>>::new(2);
         let (producer, consumer) = rb.split();
 
         let sampler = Sampler {
@@ -66,6 +77,8 @@ impl SamplerThread {
             audio_consumer: audio,
             scratch: scratch,
             audio_buffer: audio_buffer,
+            sliding_time: 0,
+            input_buffer,
         };
 
         log::info!("采样线程初始化成功");
@@ -101,16 +114,88 @@ impl SamplerThread {
             // dsp线程 采样数据然后处理数据 处理完成后发送
             while running.load(SeqCst) {
                 let data = get_fresh_data(&mut sampler.audio_consumer);
-                let freq = match data {
-                    Some(dat) => {}
+                match data {
+                    Some(dat) => {
+                        if sampler.audio_buffer.is_full() {
+                            sampler.sliding_time += 1;
+                        }
+                        sampler.audio_buffer.push([dat[0], dat[1]]);
+                    }
                     // 没有数据的时候 将线程延迟1ms
                     None => thread::sleep(Duration::from_millis(1)),
                 };
+                // 当序列满足要求的时候 进行fft
+                if sampler.audio_buffer.is_full() && sampler.sliding_time > SLIDING_SIZE {
+                    match sampler.audio_buffer.copy_buffer(&mut sampler.scratch) {
+                        Ok(_) => match sampler.channel_num {
+                            // 单通道模式 合并两个声道输入
+                            AudioSingleChannel => {
+                                sampler.input_buffer.clear();
+                                for i in 0..sampler.scratch.len() {
+                                    sampler.input_buffer[0][i] =
+                                        (sampler.scratch[i][0] + sampler.scratch[i][1]) * 0.5f32;
+                                }
+                            }
+                            // 双通道 单独存储
+                            AudioChannelNum::AudioDualChannel => {
+                                sampler.input_buffer.clear();
+                                for i in 0..sampler.scratch.len() {
+                                    sampler.input_buffer[0][i] = sampler.scratch[i][0];
+                                    sampler.input_buffer[1][i] = sampler.scratch[i][1];
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            log::error!("sliding error: {}", e);
+                        }
+                    }
+                    sampler.sliding_time = 0;
+
+                    // 处理fft
+                    match sampler.channel_num {
+                        AudioSingleChannel => match &mut sampler.fft {
+                            Some(fft) => {
+                                if fft[0].process(&sampler.input_buffer[0]).is_ok() {
+                                    let dat = vec![fft[0].get_result().clone()];
+                                    if !producer.try_push(dat).is_ok() {
+                                        log::error!("Failed to write producer in samppler thread");
+                                    }
+                                } else {
+                                    log::error!("Failed to process fft in samppler thread");
+                                };
+                            }
+                            None => {
+                                log::error!("None fft instance found in sampler thread");
+                            }
+                        },
+                        AudioChannelNum::AudioDualChannel => match &mut sampler.fft {
+                            Some(fft) => {
+                                if fft[0].process(&sampler.input_buffer[0]).is_ok()
+                                    && fft[1].process(&sampler.input_buffer[1]).is_ok()
+                                {
+                                    let dat = vec![
+                                        fft[0].get_result().clone(),
+                                        fft[1].get_result().clone(),
+                                    ];
+                                    if !producer.try_push(dat).is_ok() {
+                                        log::error!("Failed to write producer in samppler thread");
+                                    }
+                                } else {
+                                    log::error!("Failed to process fft in samppler thread");
+                                };
+                            }
+                            None => {
+                                log::error!("None fft instance found in sampler thread");
+                            }
+                        },
+                    }
+                }
             }
 
             log::info!("Sampler thread exit");
 
-            (sampler)
+            // 归还所有权
+            (sampler, running, producer)
         }));
 
         Ok(())
